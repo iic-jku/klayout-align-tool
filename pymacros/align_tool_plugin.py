@@ -450,6 +450,23 @@ class AlignToolPlugin(pya.Plugin):
                     # # Hotspot, don't log this
                     # if Debugging.DEBUG:
                     #     debug(f"lyr {lyr} ({li}), found {sh}")
+                    
+                    if sh.is_path():
+                        pts = list(sh.path.each_point())
+                        ptpairs = list(zip(pts, pts[1:]))
+                        for pt1, pt2 in ptpairs:
+                            e = pya.Edge(pt1, pt2)
+                            consider_edge_selection(
+                                AlignToolSelection(location=location,
+                                                   search_box=search_box,
+                                                   edge=e,
+                                                   path=iter.path(),
+                                                   shape=sh,
+                                                   bbox_of_instance=None,
+                                                   layer=lyr,
+                                                   snap_point=None)
+                            )
+
                     pg = sh.polygon
                     if pg is None:
                         # # Hotspot, don't log this
