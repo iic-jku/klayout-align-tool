@@ -16,7 +16,7 @@
  <interpreter>python</interpreter>
  <dsl-interpreter-name/>
  <text># --------------------------------------------------------------------------------
-# SPDX-FileCopyrightText: 2025 Martin Jan Köhler
+# SPDX-FileCopyrightText: 2025-2026 Martin Jan Köhler
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -59,6 +59,8 @@ import klayout_plugin_utils.event_loop
 import klayout_plugin_utils.object_description
 import klayout_plugin_utils.str_enum_compat
 import klayout_plugin_utils.tech_helpers
+import align_tool_editor_options
+import align_tool_editor_options_page
 import align_tool_plugin
 reload(klayout_plugin_utils.debugging)
 reload(klayout_plugin_utils.editor_options)
@@ -66,6 +68,8 @@ reload(klayout_plugin_utils.event_loop)
 reload(klayout_plugin_utils.object_description)
 reload(klayout_plugin_utils.str_enum_compat)
 reload(klayout_plugin_utils.tech_helpers)
+reload(align_tool_editor_options)
+reload(align_tool_editor_options_page)
 reload(align_tool_plugin)
 
 import klayout_plugin_utils.debugging

@@ -1,5 +1,5 @@
 # --------------------------------------------------------------------------------
-# SPDX-FileCopyrightText: 2025 Martin Jan Köhler
+# SPDX-FileCopyrightText: 2025-2026 Martin Jan Köhler
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -21,15 +21,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os 
+import math
 import sys
+import traceback
 from typing import *
 
 import pya
 
 from klayout_plugin_utils.debugging import debug, Debugging
+from klayout_plugin_utils.editor_options import EditGridKind
 from klayout_plugin_utils.event_loop import EventLoop
 from klayout_plugin_utils.str_enum_compat import StrEnum
 from klayout_plugin_utils.tech_helpers import drc_tech_grid_um
+
+from align_tool_editor_options_page import AlignToolEditorOptionsPage
+from align_tool_editor_options import (
+    AlignToolEditorOptions, 
+    GridPreviewMode,
+    CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS
+)
 
 
 class AlignToolState(StrEnum):
@@ -168,6 +178,7 @@ class AlignToolPlugin(pya.Plugin):
         self._selection1: Optional[AlignToolSelection] = None
         self.markers_selection1 = []
         self.markers_selection2 = []
+        self.grid_markers = []
         self.preview_selection1: Optional[AlignToolSelection] = None
         self.preview_selection2: Optional[AlignToolSelection] = None
         self.toolTip = pya.QToolTip()
@@ -197,6 +208,7 @@ class AlignToolPlugin(pya.Plugin):
             pass
         else:
             self.setupDock.updateState(state)
+        self.update_grid_markers()
 
     @property
     def pre_selected_objects(self) -> List[Union[pya.Instance, pya.Shape]]:
@@ -268,6 +280,9 @@ class AlignToolPlugin(pya.Plugin):
 
         self.pre_selected_objects = self.selected_objects()
         
+        self.editor_options_page.setup(self)
+        self.editor_options = AlignToolEditorOptions.load()
+        
         self.state = AlignToolState.PENDING_SELECTION1
             
     def deactivated(self):
@@ -289,9 +304,45 @@ class AlignToolPlugin(pya.Plugin):
         keyPress = pya.QKeyEvent(pya.QKeyEvent.KeyPress, esc_key, pya.Qt.NoModifier)
         pya.QApplication.sendEvent(self.view.widget(), keyPress)        
 
+    def configure(self, name: str, value: str) -> bool:
+        if self.state == AlignToolState.INACTIVE:
+            return False
+        
+        if Debugging.DEBUG:
+            debug(f"AlignToolPlugin.configure: {name}")
+            
+        if name in ('grid-micron'):
+            if self.editor_options.grid_kind == EditGridKind.GLOBAL:
+                # global grid change
+                self.editor_options_page.setup(self)
+                self.editor_options.grid_value = float(value)
+                self._clear_markers_selection2()
+                self.update_grid_markers()
+                return False
+        elif name == CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS:
+            self.editor_options = AlignToolEditorOptions.load()
+            # clear destination markers in case destination detection options where changed
+            self._clear_markers_selection2()
+            self.update_grid_markers()
+           
+        return False
+
+    def update(self):
+        """
+        Gets called when the visible rectangle has changed, 
+        i.e. after zooming in or out or panning.
+        """
+        if self.state != AlignToolState.INACTIVE:
+            self.update_grid_markers()
+
+    @property
+    def editor_options_page(self) -> AlignToolEditorOptionsPage:
+        return self.editor_options_pages()[0]
+
     def _clear_all_markers(self):
         self._clear_markers_selection1()
         self._clear_markers_selection2()
+        self._clear_grid_markers()
         
     def _clear_markers_selection1(self):
         for marker in self.markers_selection1:
@@ -304,6 +355,11 @@ class AlignToolPlugin(pya.Plugin):
             marker._destroy()
         self.markers_selection2 = []
         self.preview_selection2 = None
+
+    def _clear_grid_markers(self):
+        for marker in self.grid_markers:
+            marker._destroy()
+        self.grid_markers = []
 
     def find_nearest_edge_point(self, location: pya.Point, edge: pya.Edge) -> pya.Point:
         """
@@ -342,7 +398,13 @@ class AlignToolPlugin(pya.Plugin):
                 idxs.append(lref.layer_index())
         return idxs
     
-    def find_selection(self, location: pya.DPoint, max_distance: int, consider_rulers: bool) -> Optional[AlignToolSelection]:
+    def find_selection(self, location: pya.DPoint, max_distance: int) -> Optional[AlignToolSelection]:
+        is_destination_selection = self.state == AlignToolState.PENDING_SELECTION2
+        consider_rulers = is_destination_selection and self.editor_options.consider_rulers
+        consider_instances = not is_destination_selection or self.editor_options.consider_instances
+        consider_shapes = not is_destination_selection or self.editor_options.consider_shapes
+        consider_grid = is_destination_selection and self.editor_options.consider_grid
+        
         location = location.to_itype(self.dbu)
                 
         search_box = pya.Box(location.x - max_distance, location.y - max_distance, 
@@ -392,117 +454,119 @@ class AlignToolPlugin(pya.Plugin):
         # consider bounding box and center for instances where only the cell frame is visible
         # do not consider visible instances (where the cell frame is also not displayed)
         #
-        if self.view.max_hier_levels >= 1:
-            iter = top_cell.begin_instances_rec_overlapping(search_box)
-            iter.min_depth = max(self.view.max_hier_levels-1, 0)
-            iter.max_depth = max(self.view.max_hier_levels-1, 0)
-            i = 0
-            while not iter.at_end():
-                inst = iter.current_inst_element().inst()
-                hidden = self.view.is_cell_hidden(inst.cell.cell_index(), self.view.active_cellview_index)
-                # # Hotspot, don't log this
-                # if Debugging.DEBUG:                
-                #     debug(f"inst from cell {inst.cell.name} hidden? {hidden}, "
-                #           f"trans={iter.trans() * iter.inst_trans()}, "
-                #           f"inst_bbox={inst.bbox()}")
-                if not hidden:
-                    inst_bbox_from_top = inst.bbox().transformed(iter.trans())
-                    edges = pya.Edges(inst_bbox_from_top)
-                    for e in edges:
-                        if e.clipped(search_box) is not None:
-                            consider_edge_selection(
-                                AlignToolSelection(location=location,
-                                                   search_box=search_box,
-                                                   edge=e,
-                                                   path=iter.path(),
-                                                   shape=inst_bbox_from_top,
-                                                   bbox_of_instance=inst,
-                                                   layer=None,
-                                                   snap_point=None)  # NOTE: snap point will be set later
-                            )
-                    midpoint = inst_bbox_from_top.center()
-                    midpoint_dummy_edge = pya.Edge(midpoint, midpoint)
-                    consider_edge_selection(
-                        AlignToolSelection(location=location,
-                                           search_box=search_box,
-                                           edge=midpoint_dummy_edge,
-                                           path=iter.path(),
-                                           shape=inst_bbox_from_top,
-                                           bbox_of_instance=inst,
-                                           layer=None,
-                                           snap_point=midpoint)
-                    )
-                iter.next()
-                i += 1
-                if i >= iteration_limit:
-                    break
-        
-        # for lyr, li in enumerate(self.layout.layer_infos()):
-        ## NOTE: GUI levels 0 .. 0 means that only the TOP cell(s) are viewed from outside!
-        if self.view.max_hier_levels >= 1:
-            for lyr in visible_layer_indexes:
-                iter = top_cell.begin_shapes_rec_overlapping(lyr, search_box)
-                iter.min_depth = max(self.view.min_hier_levels-1, 0)
+        if consider_instances:
+            if self.view.max_hier_levels >= 1:
+                iter = top_cell.begin_instances_rec_overlapping(search_box)
+                iter.min_depth = max(self.view.max_hier_levels-1, 0)
                 iter.max_depth = max(self.view.max_hier_levels-1, 0)
                 i = 0
                 while not iter.at_end():
-                    sh = iter.shape()
+                    inst = iter.current_inst_element().inst()
+                    hidden = self.view.is_cell_hidden(inst.cell.cell_index(), self.view.active_cellview_index)
                     # # Hotspot, don't log this
-                    # if Debugging.DEBUG:
-                    #     debug(f"lyr {lyr} ({li}), found {sh}")
-                    
-                    if sh.is_path():
-                        pts = list(sh.path.each_point())
-                        ptpairs = list(zip(pts, pts[1:]))
-                        for pt1, pt2 in ptpairs:
-                            e = pya.Edge(pt1, pt2)
-                            consider_edge_selection(
-                                AlignToolSelection(location=location,
-                                                   search_box=search_box,
-                                                   edge=e,
-                                                   path=iter.path(),
-                                                   shape=sh,
-                                                   bbox_of_instance=None,
-                                                   layer=lyr,
-                                                   snap_point=None)
-                            )
-
-                    pg = sh.polygon
-                    if pg is None:
-                        # # Hotspot, don't log this
-                        # if Debugging.DEBUG:
-                        #     debug(f"Skip shape {sh}, it's has no polygon")
-                        pass
-                    else:
-                        p = sh.polygon.transformed(iter.itrans())
-                        for e in p.each_edge():
-                            consider_edge_selection(
-                                AlignToolSelection(location=location,
-                                                   search_box=search_box,
-                                                   edge=e,
-                                                   path=iter.path(),
-                                                   shape=sh,
-                                                   bbox_of_instance=None,
-                                                   layer=lyr,
-                                                   snap_point=None)  # NOTE: snap point will be set later
-                            )
-                        midpoint = p.bbox().center()
+                    # if Debugging.DEBUG:                
+                    #     debug(f"inst from cell {inst.cell.name} hidden? {hidden}, "
+                    #           f"trans={iter.trans() * iter.inst_trans()}, "
+                    #           f"inst_bbox={inst.bbox()}")
+                    if not hidden:
+                        inst_bbox_from_top = inst.bbox().transformed(iter.trans())
+                        edges = pya.Edges(inst_bbox_from_top)
+                        for e in edges:
+                            if e.clipped(search_box) is not None:
+                                consider_edge_selection(
+                                    AlignToolSelection(location=location,
+                                                       search_box=search_box,
+                                                       edge=e,
+                                                       path=iter.path(),
+                                                       shape=inst_bbox_from_top,
+                                                       bbox_of_instance=inst,
+                                                       layer=None,
+                                                       snap_point=None)  # NOTE: snap point will be set later
+                                )
+                        midpoint = inst_bbox_from_top.center()
                         midpoint_dummy_edge = pya.Edge(midpoint, midpoint)
                         consider_edge_selection(
                             AlignToolSelection(location=location,
                                                search_box=search_box,
                                                edge=midpoint_dummy_edge,
                                                path=iter.path(),
-                                               shape=sh,
-                                               bbox_of_instance=None,
+                                               shape=inst_bbox_from_top,
+                                               bbox_of_instance=inst,
                                                layer=None,
                                                snap_point=midpoint)
                         )
-                    
                     iter.next()
                     i += 1
                     if i >= iteration_limit:
                         break
+        
+        if consider_shapes:
+            # for lyr, li in enumerate(self.layout.layer_infos()):
+            ## NOTE: GUI levels 0 .. 0 means that only the TOP cell(s) are viewed from outside!
+            if self.view.max_hier_levels >= 1:
+                for lyr in visible_layer_indexes:
+                    iter = top_cell.begin_shapes_rec_overlapping(lyr, search_box)
+                    iter.min_depth = max(self.view.min_hier_levels-1, 0)
+                    iter.max_depth = max(self.view.max_hier_levels-1, 0)
+                    i = 0
+                    while not iter.at_end():
+                        sh = iter.shape()
+                        # # Hotspot, don't log this
+                        # if Debugging.DEBUG:
+                        #     debug(f"lyr {lyr} ({li}), found {sh}")
+                        
+                        if sh.is_path():
+                            pts = list(sh.path.each_point())
+                            ptpairs = list(zip(pts, pts[1:]))
+                            for pt1, pt2 in ptpairs:
+                                e = pya.Edge(pt1, pt2)
+                                consider_edge_selection(
+                                    AlignToolSelection(location=location,
+                                                       search_box=search_box,
+                                                       edge=e,
+                                                       path=iter.path(),
+                                                       shape=sh,
+                                                       bbox_of_instance=None,
+                                                       layer=lyr,
+                                                       snap_point=None)
+                                )
+    
+                        pg = sh.polygon
+                        if pg is None:
+                            # # Hotspot, don't log this
+                            # if Debugging.DEBUG:
+                            #     debug(f"Skip shape {sh}, it's has no polygon")
+                            pass
+                        else:
+                            p = sh.polygon.transformed(iter.itrans())
+                            for e in p.each_edge():
+                                consider_edge_selection(
+                                    AlignToolSelection(location=location,
+                                                       search_box=search_box,
+                                                       edge=e,
+                                                       path=iter.path(),
+                                                       shape=sh,
+                                                       bbox_of_instance=None,
+                                                       layer=lyr,
+                                                       snap_point=None)  # NOTE: snap point will be set later
+                                )
+                            midpoint = p.bbox().center()
+                            midpoint_dummy_edge = pya.Edge(midpoint, midpoint)
+                            consider_edge_selection(
+                                AlignToolSelection(location=location,
+                                                   search_box=search_box,
+                                                   edge=midpoint_dummy_edge,
+                                                   path=iter.path(),
+                                                   shape=sh,
+                                                   bbox_of_instance=None,
+                                                   layer=None,
+                                                   snap_point=midpoint)
+                            )
+                        
+                        iter.next()
+                        i += 1
+                        if i >= iteration_limit:
+                            break
 
         if consider_rulers:
             for a in self.view.each_annotation():
@@ -540,6 +604,22 @@ class AlignToolPlugin(pya.Plugin):
                                                snap_point=p)
                         )
 
+        if consider_grid and self.editor_options.grid_kind != EditGridKind.NONE:
+            grid_um = self.editor_options.grid_value
+            points = self.grid_coords_in_box(search_box, grid_um, self.dbu)
+            for p in points:
+                e = pya.Edge(p, p)
+                consider_edge_selection(
+                    AlignToolSelection(location=location,
+                                       search_box=search_box,
+                                       edge=e,
+                                       path=[],
+                                       shape=None,
+                                       bbox_of_instance=None,
+                                       layer=None,
+                                       snap_point=p)
+                )
+        
         if nearest.edge is None:
             return None
         
@@ -548,6 +628,29 @@ class AlignToolPlugin(pya.Plugin):
             nearest.snap_point = nearest_point
         return nearest
     
+    @staticmethod
+    def grid_coords_in_box(box: pya.Box, grid_um: float, dbu: float) -> List[pya.Point]:
+        """
+        box: pya.Box in database units
+        grid_um: grid pitch in micrometers
+        dbu: layout.dbu (micrometers per database unit)
+        Returns: list of pya.Point on the grid, inside the box
+        """
+        grid_du = grid_um / dbu  # grid pitch expressed in database units
+    
+        n_min_x = math.ceil(box.left / grid_du)
+        n_max_x = math.floor(box.right / grid_du)
+        n_min_y = math.ceil(box.bottom / grid_du)
+        n_max_y = math.floor(box.top / grid_du)
+    
+        points = []
+        for nx in range(n_min_x, n_max_x + 1):
+            x = int(round(nx * grid_du))
+            for ny in range(n_min_y, n_max_y + 1):
+                y = int(round(ny * grid_du))
+                points.append(pya.Point(x, y))
+        return points
+
     def viewport_adjust(self, v: int) -> int:
         trans = pya.CplxTrans(self.view.viewport_trans(), self.dbu)
         return v / trans.mag
@@ -590,6 +693,66 @@ class AlignToolPlugin(pya.Plugin):
 
         return markers
     
+    def _grid_preview_visible(self) -> bool:
+        if self.editor_options.grid_kind == EditGridKind.NONE:
+            return False
+        if not self.editor_options.grid_preview:
+            return False
+        # if self.state != AlignToolState.PENDING_SELECTION2:
+        #    return False
+        if self.editor_options.grid_preview_mode == GridPreviewMode.ALWAYS:
+            return True
+        elif self.editor_options.grid_preview_mode == GridPreviewMode.IF_CONSIDERING_GRID:
+            return self.editor_options.consider_grid
+        else:
+            return False    
+    
+    def update_grid_markers(self):
+        self._clear_grid_markers()
+        
+        if not self._grid_preview_visible():
+            return
+            
+        if self.editor_options.grid_kind == EditGridKind.NONE:
+            return
+            
+        grid_um = self.editor_options.grid_value
+        if grid_um <= 0:
+            return
+            
+        visible_box = self.view.box().to_itype(self.dbu)
+                
+        grid_du = grid_um / self.dbu
+    
+        n_min_x = math.ceil(visible_box.left / grid_du)
+        n_max_x = math.floor(visible_box.right / grid_du)
+        n_min_y = math.ceil(visible_box.bottom / grid_du)
+        n_max_y = math.floor(visible_box.top / grid_du)
+    
+        # bail out if zoomed out far enough that this would spam thousands of markers
+        max_lines = 500
+        if (n_max_x - n_min_x + 1) > max_lines or (n_max_y - n_min_y + 1) > max_lines:
+            return
+    
+        def make_line_marker(edge: pya.Edge) -> pya.Marker:
+            marker = pya.Marker(self.view)
+            marker.line_style     = 1   # dashed, to distinguish from selection markers
+            marker.line_width     = 1
+            marker.vertex_size    = 0
+            marker.dither_pattern = 1
+            marker.set(edge.to_dtype(self.dbu))
+            return marker
+    
+        for nx in range(n_min_x, n_max_x + 1):
+            x = int(round(nx * grid_du))
+            edge = pya.Edge(pya.Point(x, visible_box.bottom), pya.Point(x, visible_box.top))
+            self.grid_markers.append(make_line_marker(edge))
+    
+        for ny in range(n_min_y, n_max_y + 1):
+            y = int(round(ny * grid_du))
+            edge = pya.Edge(pya.Point(visible_box.left, y), pya.Point(visible_box.right, y))
+            self.grid_markers.append(make_line_marker(edge))            
+            
     def mouse_moved_event(self, dpoint: pya.DPoint, buttons: int, prio: bool):
         if prio:
             # # Hotspot, don't log this       
@@ -597,11 +760,8 @@ class AlignToolPlugin(pya.Plugin):
             #     debug(f"mouse moved event, p={dpoint}, prio={prio}")
             
             # only consider rulers to specify a destination
-            consider_rulers = self.state == AlignToolState.PENDING_SELECTION2
-            
             selection = self.find_selection(location=dpoint, 
-                                            max_distance=self.max_distance,
-                                            consider_rulers=consider_rulers)
+                                            max_distance=self.max_distance)
             if selection is None:
                 if self.state == AlignToolState.INACTIVE:
                     return False
@@ -750,6 +910,16 @@ class AlignToolPluginFactory(pya.PluginFactory):
     def __init__(self):
         super().__init__()
         self.register(-1000, "Align Tool", "Align (A)", ':align_hcenter_32px')
+  
+    def create_editor_options_pages(self):
+        if Debugging.DEBUG:
+            debug("AlignToolPluginFactory.create_editor_options_pages")
+        try:
+            options_page = AlignToolEditorOptionsPage("Align Tool Options", 0)
+            self.add_editor_options_page(options_page)
+        except Exception as e:
+            print(f"ERROR: AlignToolPluginFactory failed to register editor options page due to exception: {e}")
+            traceback.print_exc()
   
     def create_plugin(self, manager, root, view):
         return AlignToolPlugin(view)
