@@ -23,23 +23,29 @@ import pya
     
 from klayout_plugin_utils.debugging import debug, Debugging
 from klayout_plugin_utils.editor_options import EditGridKind
+from klayout_plugin_utils.str_enum_compat import DualStrEnum
 
 # ---------------------------------------------------------------------------
 
 CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS = 'AlignToolPlugin__EditorOptions'
 
 
+class GridPreviewMode(DualStrEnum):
+    ALWAYS = 'always', 'Always'
+    IF_CONSIDERING_GRID = 'if_consider_grid', 'Only if considering grid'
+
+
 @dataclass
 class AlignToolEditorOptions:
     grid_kind: EditGridKind = EditGridKind.GLOBAL
     grid_value: float = 0.1
+    grid_preview: bool = True
+    grid_preview_mode: GridPreviewMode = GridPreviewMode.IF_CONSIDERING_GRID
     
     consider_shapes: bool = True
     consider_instances: bool = True
     consider_grid: bool = True
     consider_rulers: bool = True
-    consider_ruler_segments: bool = False
-    ruler_segment_pitch: float = 0.50
 
     @classmethod
     def load(cls) -> AlignToolEditorOptions:
@@ -63,16 +69,18 @@ class AlignToolEditorOptions:
                 if grid_value_str and grid_value_str.strip() != '':
                     options.grid_value = float(grid_value_str)
                 
-                
-                ruler_segment_pitch_str = d['ruler_segment_pitch']
-                if ruler_segment_pitch_str.strip() != '':
-                    options.ruler_segment_pitch = float(ruler_segment_pitch_str)
-                
+                grid_preview_mode_str = d.get('grid_preview_mode')
+                if grid_preview_mode_str in GridPreviewMode:
+                    options.grid_preview_mode = GridPreviewMode(grid_preview_mode_str)
+
+                grid_preview_str = d.get('grid_preview')
+                if grid_preview_str:
+                    options.grid_preview = cls.str2bool(grid_preview_str)
+                    
                 options.consider_shapes = cls.str2bool(d['consider_shapes'])
                 options.consider_instances = cls.str2bool(d['consider_instances'])
                 options.consider_grid = cls.str2bool(d['consider_grid'])
                 options.consider_rulers = cls.str2bool(d['consider_rulers'])
-                options.consider_ruler_segments = cls.str2bool(d['consider_ruler_segments'])
         except Exception as e:
             if Debugging.DEBUG:
                 debug(f"AlignToolEditorOptions.load: failed to load options, "
@@ -91,14 +99,14 @@ class AlignToolEditorOptions:
     
     def dict(self) -> Dict[str, str]:
         return {
-            'grid_kind': EditGridKind(self.grid_kind.value),
+            'grid_kind': self.grid_kind.value,
             'grid_value': str(self.grid_value),
+            'grid_preview': self.bool2str(self.grid_preview),
+            'grid_preview_mode': self.grid_preview_mode.value,
             'consider_shapes': self.bool2str(self.consider_shapes),
             'consider_instances': self.bool2str(self.consider_instances),
             'consider_grid': self.bool2str(self.consider_grid),
             'consider_rulers': self.bool2str(self.consider_rulers),
-            'consider_ruler_segments': self.bool2str(self.consider_ruler_segments),
-            'ruler_segment_pitch': str(self.ruler_segment_pitch),
         }
     
     @staticmethod    

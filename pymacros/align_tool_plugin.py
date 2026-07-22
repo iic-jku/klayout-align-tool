@@ -35,7 +35,11 @@ from klayout_plugin_utils.str_enum_compat import StrEnum
 from klayout_plugin_utils.tech_helpers import drc_tech_grid_um
 
 from align_tool_editor_options_page import AlignToolEditorOptionsPage
-from align_tool_editor_options import AlignToolEditorOptions, CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS
+from align_tool_editor_options import (
+    AlignToolEditorOptions, 
+    GridPreviewMode,
+    CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS
+)
 
 
 class AlignToolState(StrEnum):
@@ -174,6 +178,7 @@ class AlignToolPlugin(pya.Plugin):
         self._selection1: Optional[AlignToolSelection] = None
         self.markers_selection1 = []
         self.markers_selection2 = []
+        self.grid_markers = []
         self.preview_selection1: Optional[AlignToolSelection] = None
         self.preview_selection2: Optional[AlignToolSelection] = None
         self.toolTip = pya.QToolTip()
@@ -203,6 +208,7 @@ class AlignToolPlugin(pya.Plugin):
             pass
         else:
             self.setupDock.updateState(state)
+        self.update_grid_markers()
 
     @property
     def pre_selected_objects(self) -> List[Union[pya.Instance, pya.Shape]]:
@@ -306,15 +312,28 @@ class AlignToolPlugin(pya.Plugin):
             debug(f"AlignToolPlugin.configure: {name}")
             
         if name in ('grid-micron'):
-            # global grid change
-            self.editor_options_page.setup(self)
-            return False
+            if self.editor_options.grid_kind == EditGridKind.GLOBAL:
+                # global grid change
+                self.editor_options_page.setup(self)
+                self.editor_options.grid_value = float(value)
+                self._clear_markers_selection2()
+                self.update_grid_markers()
+                return False
         elif name == CONFIG_KEY__ALIGN_TOOL_EDITOR_OPTIONS:
             self.editor_options = AlignToolEditorOptions.load()
             # clear destination markers in case destination detection options where changed
             self._clear_markers_selection2()
+            self.update_grid_markers()
            
         return False
+
+    def update(self):
+        """
+        Gets called when the visible rectangle has changed, 
+        i.e. after zooming in or out or panning.
+        """
+        if self.state != AlignToolState.INACTIVE:
+            self.update_grid_markers()
 
     @property
     def editor_options_page(self) -> AlignToolEditorOptionsPage:
@@ -323,6 +342,7 @@ class AlignToolPlugin(pya.Plugin):
     def _clear_all_markers(self):
         self._clear_markers_selection1()
         self._clear_markers_selection2()
+        self._clear_grid_markers()
         
     def _clear_markers_selection1(self):
         for marker in self.markers_selection1:
@@ -335,6 +355,11 @@ class AlignToolPlugin(pya.Plugin):
             marker._destroy()
         self.markers_selection2 = []
         self.preview_selection2 = None
+
+    def _clear_grid_markers(self):
+        for marker in self.grid_markers:
+            marker._destroy()
+        self.grid_markers = []
 
     def find_nearest_edge_point(self, location: pya.Point, edge: pya.Edge) -> pya.Point:
         """
@@ -668,6 +693,66 @@ class AlignToolPlugin(pya.Plugin):
 
         return markers
     
+    def _grid_preview_visible(self) -> bool:
+        if self.editor_options.grid_kind == EditGridKind.NONE:
+            return False
+        if not self.editor_options.grid_preview:
+            return False
+        # if self.state != AlignToolState.PENDING_SELECTION2:
+        #    return False
+        if self.editor_options.grid_preview_mode == GridPreviewMode.ALWAYS:
+            return True
+        elif self.editor_options.grid_preview_mode == GridPreviewMode.IF_CONSIDERING_GRID:
+            return self.editor_options.consider_grid
+        else:
+            return False    
+    
+    def update_grid_markers(self):
+        self._clear_grid_markers()
+        
+        if not self._grid_preview_visible():
+            return
+            
+        if self.editor_options.grid_kind == EditGridKind.NONE:
+            return
+            
+        grid_um = self.editor_options.grid_value
+        if grid_um <= 0:
+            return
+            
+        visible_box = self.view.box().to_itype(self.dbu)
+                
+        grid_du = grid_um / self.dbu
+    
+        n_min_x = math.ceil(visible_box.left / grid_du)
+        n_max_x = math.floor(visible_box.right / grid_du)
+        n_min_y = math.ceil(visible_box.bottom / grid_du)
+        n_max_y = math.floor(visible_box.top / grid_du)
+    
+        # bail out if zoomed out far enough that this would spam thousands of markers
+        max_lines = 500
+        if (n_max_x - n_min_x + 1) > max_lines or (n_max_y - n_min_y + 1) > max_lines:
+            return
+    
+        def make_line_marker(edge: pya.Edge) -> pya.Marker:
+            marker = pya.Marker(self.view)
+            marker.line_style     = 1   # dashed, to distinguish from selection markers
+            marker.line_width     = 1
+            marker.vertex_size    = 0
+            marker.dither_pattern = 1
+            marker.set(edge.to_dtype(self.dbu))
+            return marker
+    
+        for nx in range(n_min_x, n_max_x + 1):
+            x = int(round(nx * grid_du))
+            edge = pya.Edge(pya.Point(x, visible_box.bottom), pya.Point(x, visible_box.top))
+            self.grid_markers.append(make_line_marker(edge))
+    
+        for ny in range(n_min_y, n_max_y + 1):
+            y = int(round(ny * grid_du))
+            edge = pya.Edge(pya.Point(visible_box.left, y), pya.Point(visible_box.right, y))
+            self.grid_markers.append(make_line_marker(edge))            
+            
     def mouse_moved_event(self, dpoint: pya.DPoint, buttons: int, prio: bool):
         if prio:
             # # Hotspot, don't log this       

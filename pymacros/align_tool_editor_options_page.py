@@ -32,7 +32,7 @@ import pya
 
 from klayout_plugin_utils.debugging import debug, Debugging
 
-from align_tool_editor_options import AlignToolEditorOptions
+from align_tool_editor_options import AlignToolEditorOptions, GridPreviewMode
 from klayout_plugin_utils.editor_options import EditGridKind
 
 
@@ -119,15 +119,16 @@ class AlignToolEditorOptionsPage(pya.EditorOptionsPage):
         pid = self._page_id
         self.page.grid_cb.currentIndexChanged(_make_safe_callback(pid, '_on_grid_mode_changed'))
         self.page.edit_grid_le.editingFinished(_make_safe_callback(pid, '_on_edited'))
+        self.page.grid_preview_cbx.stateChanged(_make_safe_callback(pid, '_on_grid_preview_toggled'))
+        self.page.grid_preview_cb.currentIndexChanged(_make_safe_callback(pid, '_on_edited'))
         self.page.consider_shapes_cbx.stateChanged(_make_safe_callback(pid, '_on_edited'))
         self.page.consider_instances_cbx.stateChanged(_make_safe_callback(pid, '_on_edited'))
         self.page.consider_grid_cbx.stateChanged(_make_safe_callback(pid, '_on_edited'))
         self.page.consider_rulers_cbx.stateChanged(_make_safe_callback(pid, '_on_edited'))
-        self.page.consider_ruler_segments_cbx.stateChanged(_make_safe_callback(pid, '_on_edited'))
-        self.page.ruler_segment_pitch_le.editingFinished(_make_safe_callback(pid, '_on_edited'))
         
         # Initial enable state
         self._update_grid_enable()
+        self._update_grid_preview_enable()
         
         self._in_setup = False
 
@@ -142,31 +143,39 @@ class AlignToolEditorOptionsPage(pya.EditorOptionsPage):
         
     def update_ui_from_config(self, aeo: AlignToolEditorOptions):
         if aeo.grid_kind == EditGridKind.NONE:
-            self.grid_cb.currentIndex = 0
+            self.page.grid_cb.currentIndex = 0
         elif aeo.grid_kind == EditGridKind.GLOBAL:
-            self.grid_cb.currentIndex = 1
+            self.page.grid_cb.currentIndex = 1
         elif aeo.grid_kind == EditGridKind.OTHER:
-            self.grid_cb.currentIndex = 2
+            self.page.grid_cb.currentIndex = 2
         else:
             raise NotImplementedError(f"Unexpected EditGridKind enum case: {aeo.grid_kind}")
 
         # Set the custom value; _update_grid_enable will override display
         # for off/global modes
-        self.edit_grid_le.setText(f"{_to_float(aeo.grid_value, 0.005):.3f}")
-    
+        self.page.edit_grid_le.setText(f"{_to_float(aeo.grid_value, 0.005):.3f}")
+
+        self.page.grid_preview_cbx.setChecked(aeo.grid_preview)
+        if aeo.grid_preview_mode == GridPreviewMode.ALWAYS:
+            self.page.grid_preview_cb.currentIndex = 0
+        elif aeo.grid_preview_mode == GridPreviewMode.IF_CONSIDERING_GRID:
+            self.page.grid_preview_cb.currentIndex = 1
+        else:
+            raise NotImplementedError(f"Unexpected GridPreviewMode enum case: {aeo.grid_preview_mode}")
+        
+        self._update_grid_preview_enable()
+        
         self.page.consider_shapes_cbx.setChecked(aeo.consider_shapes)
         self.page.consider_instances_cbx.setChecked(aeo.consider_instances)
         self.page.consider_grid_cbx.setChecked(aeo.consider_grid)
         self.page.consider_rulers_cbx.setChecked(aeo.consider_rulers)
-        self.page.consider_ruler_segments_cbx.setChecked(aeo.consider_ruler_segments)
-        self.page.ruler_segment_pitch_le.text = aeo.ruler_segment_pitch
                
         self._update_grid_enable()
 
     def config_from_ui(self) -> AlignToolEditorOptions:
         aeo = AlignToolEditorOptions()
 
-        grid_idx = self.grid_cb.currentIndex
+        grid_idx = self.page.grid_cb.currentIndex
         if grid_idx == 0:
             aeo.grid_kind = EditGridKind.NONE
         elif grid_idx == 1:
@@ -174,14 +183,22 @@ class AlignToolEditorOptionsPage(pya.EditorOptionsPage):
         elif grid_idx == 2:
             aeo.grid_kind = EditGridKind.OTHER
         
-        aeo.grid_value = _to_float(self.edit_grid_le.text, 0.005)
+        aeo.grid_value = _to_float(self.page.edit_grid_le.text, 0.005)
+                
+        aeo.grid_preview = self.page.grid_preview_cbx.checked
+        
+        preview_idx = self.page.grid_preview_cb.currentIndex
+        if preview_idx == 0:
+            aeo.grid_preview_mode = GridPreviewMode.ALWAYS
+        elif preview_idx == 1:
+            aeo.grid_preview_mode = GridPreviewMode.IF_CONSIDERING_GRID
+        else:
+            raise NotImplementedError(f"unexpected combobox value with index {preview_idx}")
         
         aeo.consider_shapes = self.page.consider_shapes_cbx.checked
         aeo.consider_instances = self.page.consider_instances_cbx.checked
         aeo.consider_grid = self.page.consider_grid_cbx.checked
         aeo.consider_rulers = self.page.consider_rulers_cbx.checked
-        aeo.consider_ruler_segments = self.page.consider_ruler_segments_cbx.checked
-        aeo.ruler_segment_pitch = self.page.ruler_segment_pitch_le.text
         return aeo
 
     # ------------------------------------------------------------------ #
@@ -205,21 +222,33 @@ class AlignToolEditorOptionsPage(pya.EditorOptionsPage):
         except Exception as e:
             traceback.print_exc()
 
+    def _on_grid_preview_toggled(self, *_):
+        if self._in_setup:
+            return
+        try:
+            self._update_grid_preview_enable()
+            self.edited()
+        except Exception as e:
+            traceback.print_exc()
+    
+    def _update_grid_preview_enable(self):
+        self.page.grid_preview_cb.setEnabled(self.page.grid_preview_cbx.checked)
+
     def _update_grid_enable(self):
-        mode = self.grid_cb.currentIndex
+        mode = self.page.grid_cb.currentIndex
         custom = (mode == 2)
-        self.edit_grid_le.setEnabled(custom)
+        self.page.edit_grid_le.setEnabled(custom)
         # When not custom, show the effective value (global grid or 0 for off)
         if mode == 0:
-            self.edit_grid_le.setText('')
-            self.edit_grid_le.setPlaceholderText('(none)')
+            self.page.edit_grid_le.setText('')
+            self.page.edit_grid_le.setPlaceholderText('(none)')
         elif mode == 1:
             lv = pya.LayoutView.current()
             um = float(lv.get_config('grid-micron'))
-            self.edit_grid_le.setText(f"{um:.3f}")
-            self.edit_grid_le.setPlaceholderText('')
+            self.page.edit_grid_le.setText(f"{um:.3f}")
+            self.page.edit_grid_le.setPlaceholderText('')
         else:
-            self.edit_grid_le.setPlaceholderText('')
+            self.page.edit_grid_le.setPlaceholderText('')
 
     # ------------------------------------------------------------------ #
     # EditorOptionsPage virtual methods                                    #
