@@ -24,6 +24,8 @@ panel (Edit > Editor Options, or F3) **without** any hierarchy-related controls
 Requires KLayout ≥ 0.30.4 (EditorOptionsPage introduced there).
 """
 
+from __future__ import annotations
+
 import os
 import traceback
 from typing import *
