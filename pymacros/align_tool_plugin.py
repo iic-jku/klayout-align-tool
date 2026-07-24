@@ -721,7 +721,12 @@ class AlignToolPlugin(pya.Plugin):
             return
             
         visible_box = self.view.box().to_itype(self.dbu)
-                
+        
+        # NOTE: because enlarging the window will not call update()
+        #       we'll draw the grid larger than the viewport
+        visible_box.enlarge(visible_box.width()*2,
+                            visible_box.height()*2)
+        
         grid_du = grid_um / self.dbu
     
         n_min_x = math.ceil(visible_box.left / grid_du)
